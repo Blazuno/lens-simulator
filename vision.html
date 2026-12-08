@@ -98,7 +98,7 @@ details{margin-top:12px}summary{cursor:pointer;font-weight:600;min-height:44px;d
         <p><b style="color:var(--ink)">Camera autofocus</b>. Some Android phones report how far away they've focused. If yours is accurate, it can correct the depth model.</p>
         <div class="range" id="afRows"></div>
         <div class="row" style="margin-top:8px"><button class="btn go" id="sweep" disabled>Measure centre by focus sweep</button></div>
-        <p id="sweepNote" style="margin-top:8px">Steps the lens through its focus range, finds where the centre of the view (dashed box) is sharpest, and calibrates the depth model to that distance. The picture racks focus for a few seconds; hold still and aim at something with detail.</p>
+        <p id="sweepNote" style="margin-top:8px">Steps the lens through its focus range, finds where the centre of the view (dashed box) is sharpest, and calibrates the depth model to that distance. The picture racks focus for a few seconds (tap again to cancel); hold still and aim at something with detail.</p>
         <label class="check"><input type="checkbox" id="useAF" disabled> Correct continuously with reported autofocus</label>
         <p id="afNote">Start the camera to check this phone.</p>
       </div>
@@ -396,14 +396,16 @@ async function depthLoop() {
 
 // ---------- sources ----------
 function setSource(el, w, h, live) { SRC.el = el; SRC.w = w; SRC.h = h; SRC.ready = true; SRC.live = live; $('empty').hidden = true; hasDepth = false; DEP.d = null; dirty = true; changed(); }
-$('cam').addEventListener('click', async () => {
-  if (SRC.live) { SRC.live = false; stream && stream.getTracks().forEach(t => t.stop()); $('cam').textContent = 'Start camera'; $('afMark').hidden = true; msg('Camera stopped'); return; }
-  try { stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment', width: { ideal: 1280 }, height: { ideal: 960 } }, audio: false }); }
-  catch (e) { msg('Camera blocked (' + (e.name || 'error') + '). Use Take a photo instead.', true); return; }
+async function startCamera() {
+  stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment', width: { ideal: 1280 }, height: { ideal: 960 } }, audio: false });
   await setupAF(stream.getVideoTracks()[0]);
   const v = document.createElement('video'); v.playsInline = true; v.muted = true; v.srcObject = stream; await v.play();
-  setSource(v, v.videoWidth, v.videoHeight, true); $('cam').textContent = 'Stop camera';
+  setSource(v, v.videoWidth, v.videoHeight, true); watchFrames(v); $('cam').textContent = 'Stop camera';
   msg('Starting depth…'); depthLoop();
+}
+$('cam').addEventListener('click', async () => {
+  if (SRC.live) { SW.cancel = true; SRC.live = false; stream && stream.getTracks().forEach(t => t.stop()); $('cam').textContent = 'Start camera'; $('afMark').hidden = true; msg('Camera stopped'); return; }
+  try { await startCamera(); } catch (e) { msg('Camera blocked (' + (e.name || 'error') + '). Use Take a photo instead.', true); }
 });
 $('file').addEventListener('change', async e => {
   const file = e.target.files[0]; if (!file) return;
@@ -448,7 +450,7 @@ async function setupAF(track) {
   AF.track = null; AF.caps = null; AF.fd = null; AF.scale = P.scale;
   const caps = track.getCapabilities ? track.getCapabilities() : {};
   AF.caps = caps;
-  if (caps.focusMode && caps.focusMode.includes('continuous')) { try { await track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }); } catch (e) {} }
+  if (caps.focusMode && caps.focusMode.includes('continuous')) { try { await withTimeout(track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }), 2500, 'autofocus'); } catch (e) {} }
   if (caps.focusDistance) AF.track = track;
   $('useAF').disabled = !caps.focusDistance;
   $('sweep').disabled = !(caps.focusDistance && caps.focusMode && caps.focusMode.includes('manual'));
@@ -489,49 +491,77 @@ function centreSharpness() {   // variance of the Laplacian over the centre crop
   }
   return sum2 / n - (sum / n) ** 2;
 }
-const nextFrames = k => new Promise(res => {
-  const v = SRC.el; let left = k; const done = setTimeout(res, 60 * k + 80);
-  if (!v.requestVideoFrameCallback) return;
-  const step = () => { if (--left <= 0) { clearTimeout(done); res(); } else v.requestVideoFrameCallback(step); };
-  v.requestVideoFrameCallback(step);
-});
-async function sharpAt(D) {   // set focus to D dioptres, wait for the lens, measure (median of 2 frames)
-  await AF.track.applyConstraints({ advanced: [{ focusMode: 'manual', focusDistance: 1 / D }] });
-  await nextFrames(3);
-  const a = centreSharpness(); await nextFrames(1); const b = centreSharpness();
+// Every camera call is time-limited: on some Android phones a focus change stalls the stream or never resolves.
+const withTimeout = (pr, ms, what) => Promise.race([pr, new Promise((_, rej) => setTimeout(() => rej(new Error(what + ' took longer than ' + ms / 1000 + ' s')), ms))]);
+const FR = { n: 0, t: performance.now() };   // frames actually delivered by the camera
+function watchFrames(v) {
+  if (v.requestVideoFrameCallback) { const cb = () => { FR.n++; FR.t = performance.now(); if (SRC.el === v && SRC.live) v.requestVideoFrameCallback(cb); }; v.requestVideoFrameCallback(cb); }
+  else { let last = -1; const iv = setInterval(() => { if (SRC.el !== v || !SRC.live) return clearInterval(iv); if (v.currentTime !== last) { last = v.currentTime; FR.n++; FR.t = performance.now(); } }, 30); }
+}
+async function newFrames(k, ms) {   // resolves after k fresh camera frames; throws if the stream stops
+  const start = FR.n, t0 = performance.now();
+  while (FR.n - start < k) {
+    if (performance.now() - t0 > ms) throw new Error('camera stopped sending frames');
+    await new Promise(r => setTimeout(r, 15));
+  }
+}
+const SW = { cancel: false };
+const swLog = t => { $('sweepNote').textContent = t; };
+async function setFocus(c, label) { await withTimeout(AF.track.applyConstraints({ advanced: [c] }), 2500, label); }
+async function sharpAt(D, i, total) {
+  if (SW.cancel) throw new Error('cancelled');
+  swLog('Step ' + (i + 1) + ' of ' + total + ': focusing at ' + fmtCM(1 / D) + '…');
+  await setFocus({ focusMode: 'manual', focusDistance: 1 / D }, 'setting focus to ' + fmtCM(1 / D));
+  await newFrames(3, 2000);
+  const a = centreSharpness(); await newFrames(1, 1000); const b = centreSharpness();
   return Math.max(a, b);
 }
+async function restoreAF() {
+  try { await setFocus({ focusMode: 'continuous' }, 'restoring autofocus'); return true; } catch (e) { return false; }
+}
+async function restartCamera() {   // last resort when the stream has died
+  swLog('The camera stalled; restarting it…');
+  SRC.live = false; stream && stream.getTracks().forEach(t => t.stop());
+  await new Promise(r => setTimeout(r, 300));
+  await withTimeout(startCamera(), 8000, 'restarting the camera');
+}
 $('sweep').addEventListener('click', async () => {
-  if (!SRC.live || !AF.track || AF.sweeping) return;
+  if (AF.sweeping) { SW.cancel = true; swLog('Cancelling…'); return; }
+  if (!SRC.live || !AF.track) return;
   const rg = AF.caps.focusDistance, Dhi = Math.min(1 / rg.min, 9), Dlo = Math.max(1 / rg.max, 0.25);
-  AF.sweeping = true; $('sweep').disabled = true; const t0 = performance.now();
+  const NC = 9, NF = 4, TOTAL = NC + NF;
+  AF.sweeping = true; SW.cancel = false; $('sweep').textContent = 'Cancel sweep'; const t0 = performance.now();
+  let stalled = false;
   try {
-    // coarse pass, evenly spaced in dioptres (where defocus is linear)
     const coarse = [];
-    for (let i = 0; i < 13; i++) { const D = Dlo + (Dhi - Dlo) * i / 12; $('sweepNote').textContent = 'Sweeping focus… ' + Math.round(i / 18 * 100) + '%'; coarse.push([D, await sharpAt(D)]); }
-    const best = coarse.reduce((a, b) => b[1] > a[1] ? b : a), step = (Dhi - Dlo) / 12;
-    const med = [...coarse].map(c => c[1]).sort((a, b) => a - b)[6];
+    for (let i = 0; i < NC; i++) { const D = Dlo + (Dhi - Dlo) * i / (NC - 1); coarse.push([D, await sharpAt(D, i, TOTAL)]); }
+    const best = coarse.reduce((a, b) => b[1] > a[1] ? b : a), step = (Dhi - Dlo) / (NC - 1);
+    const med = coarse.map(c => c[1]).sort((a, b) => a - b)[NC >> 1];
     if (best[1] < med * 1.25) throw new Error('not enough detail in the centre to find focus');
-    // fine pass around the peak, then a parabola through the best three points
-    const fine = [];
-    for (let i = -2; i <= 2; i++) { const D = Math.min(Dhi, Math.max(Dlo, best[0] + i * step / 2)); $('sweepNote').textContent = 'Sweeping focus… ' + Math.round((13 + i + 2) / 18 * 100) + '%'; fine.push([D, await sharpAt(D)]); }
+    const fine = [best];
+    for (const [j, off] of [[0, -0.66], [1, -0.33], [2, 0.33], [3, 0.66]]) { const D = Math.min(Dhi, Math.max(Dlo, best[0] + off * step)); fine.push([D, await sharpAt(D, NC + j, TOTAL)]); }
     fine.sort((a, b) => a[0] - b[0]);
     let k = fine.reduce((bi, c, i) => c[1] > fine[bi][1] ? i : bi, 0); k = Math.min(fine.length - 2, Math.max(1, k));
     const [[x0, y0], [x1, y1], [x2, y2]] = [fine[k - 1], fine[k], fine[k + 1]], den = (y0 - 2 * y1 + y2);
-    const Dbest = den < 0 ? x1 + 0.5 * (x1 - x0) * (y0 - y2) / den : x1;
-    const dist = 1 / Math.min(Dhi, Math.max(Dlo, Dbest));
-    // restore autofocus, refresh depth, then calibrate the model's centre reading to the measured distance
-    try { await AF.track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }); } catch (e) {}
-    await nextFrames(8); AF.sweeping = false; await depthOnce();
+    // vertex of the parabola through three (possibly unevenly spaced) points
+    const q = (x1 - x0) * (y1 - y2) - (x1 - x2) * (y1 - y0);
+    const Dbest = den < 0 && Math.abs(q) > 1e-12 ? x1 - 0.5 * ((x1 - x0) ** 2 * (y1 - y2) - (x1 - x2) ** 2 * (y1 - y0)) / q : x1;
+    const dist = 1 / Math.min(Dhi, Math.max(Dlo, isFinite(Dbest) ? Dbest : x1));
+    swLog('Restoring autofocus…'); await restoreAF();
+    AF.sweeping = false;
+    await newFrames(5, 2500); await depthOnce();
     const ratio = dist / (AF.centre * P.scale);
     P.scale = Math.min(5, Math.max(0.2, P.scale * ratio)); save(); rescaleDepth(ratio); calNote();
     AF.sweepResult = fmtCM(dist) + ' (model now × ' + P.scale.toFixed(2) + ')';
-    $('sweepNote').textContent = 'Centre measured at ' + fmtCM(dist) + ' in ' + ((performance.now() - t0) / 1000).toFixed(1) + ' s. Depth model calibrated to match. Check it against a tape measure once to confirm this phone\'s focus scale is accurate.';
+    swLog('Centre measured at ' + fmtCM(dist) + ' in ' + ((performance.now() - t0) / 1000).toFixed(1) + ' s. Depth model calibrated to match. Check it once against a tape measure.');
   } catch (e) {
-    try { await AF.track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }); } catch (e2) {}
-    $('sweepNote').textContent = 'Focus sweep failed: ' + e.message + '.';
+    stalled = /stopped sending frames|took longer/.test(e.message);
+    const at = $('sweepNote').textContent;
+    if (!stalled) await restoreAF();
+    swLog(e.message === 'cancelled' ? 'Sweep cancelled.' : 'Focus sweep failed: ' + e.message + '. (Last step: ' + at + ')');
   }
-  AF.sweeping = false; $('sweep').disabled = false; renderAF(true);
+  AF.sweeping = false; $('sweep').textContent = 'Measure centre by focus sweep'; renderAF(true);
+  if (stalled) { const note = $('sweepNote').textContent; try { await restartCamera(); swLog(note + ' Camera restarted. This phone may not support manual focus from the browser; use calibration instead.'); } catch (e) { swLog(note + ' Could not restart the camera: ' + e.message); } }
 });
 function rescaleDepth(ratio) {   // demand scales inversely with distance
   if (!DEP.d) return;
