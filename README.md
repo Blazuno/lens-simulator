@@ -3,7 +3,27 @@
 A mobile web app that uses the phone camera to simulate eyeglass lens types:
 single vision, bifocal, trifocal, progressive and more.
 
-## Current stage: depth test
+## Pages
+
+- **`vision.html`: uncorrected vision simulator.** Enter a prescription (sphere, cylinder, axis) and age.
+  The live camera view is blurred per pixel the way that eye would see it, using the metric depth model
+  below. Split view compares uncorrected with corrected; tap to measure distance and blur.
+- **`index.html`: depth test.** Benchmarks the depth model on the phone and shows distances.
+
+### How the vision simulation works
+
+For each pixel: focus demand `D = 1 / distance` (dioptres). The eye's far-point vergence per meridian is
+`−sphere` (axis meridian) and `−(sphere + cylinder)` (perpendicular); accommodation `0…amp` (Hofstetter
+average `18.5 − 0.3 × age`) is chosen to best focus that pixel. Residual error per meridian, less a 0.15 D
+depth of focus, times pupil diameter gives the blur angle, which becomes an **elliptical disc**
+blur rotated by the axis (astigmatism), gathered in linear light in a WebGL2 shader.
+Axis uses the standard TABO convention as seen by the wearer.
+
+At 1× the camera's ~50–67° field is shrunk onto a screen that covers ~11° of your view, so blur looks
+smaller than in life; **True scale** zooms to match (assumes 0.165 mm per CSS pixel and a chosen viewing
+distance).
+
+## Depth test
 
 `index.html` is a feasibility test. It runs
 [Depth Anything V2 Metric Indoor Small](https://huggingface.co/depth-anything/Depth-Anything-V2-Metric-Indoor-Small-hf)
