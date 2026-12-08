@@ -28,6 +28,7 @@ h1{font:700 clamp(26px,5vw,36px)/1.05 'Inter Tight',Inter,sans-serif;margin:0 0 
 .lab{position:absolute;top:10px;background:rgba(0,0,0,.62);color:#fff;font-size:13px;padding:3px 9px;border-radius:6px;pointer-events:none}
 .lab.l{left:10px}.lab.r{right:10px}
 #probe{position:absolute;left:10px;bottom:10px;right:10px;background:rgba(0,0,0,.7);color:#fff;font-size:14px;padding:8px 12px;border-radius:8px;pointer-events:none;font-variant-numeric:tabular-nums}
+#afMark{position:absolute;left:50%;top:50%;width:64px;height:64px;margin:-32px 0 0 -32px;border:2px dashed rgba(255,255,255,.85);border-radius:8px;pointer-events:none}
 #ring{position:absolute;width:26px;height:26px;margin:-13px 0 0 -13px;border:2px solid #fff;border-radius:50%;box-shadow:0 0 0 1px rgba(0,0,0,.5);pointer-events:none}
 .panel{background:var(--panel);border-radius:12px;padding:14px 16px}
 .panel h2{font:600 15px Inter,sans-serif;margin:0 0 10px;color:var(--mute)}
@@ -72,7 +73,7 @@ details{margin-top:12px}summary{cursor:pointer;font-weight:600;min-height:44px;d
       <canvas id="gl"></canvas>
       <div class="empty" id="empty">Start the camera or take a photo</div>
       <span class="lab l" id="labL" hidden>Uncorrected</span><span class="lab r" id="labR" hidden>With glasses</span>
-      <div id="ring" hidden></div>
+      <div id="ring" hidden></div><div id="afMark" hidden></div>
       <div id="probe" hidden></div>
     </section>
 
@@ -93,6 +94,12 @@ details{margin-top:12px}summary{cursor:pointer;font-weight:600;min-height:44px;d
       <div class="chips" id="presets"></div>
 
       <div class="range" id="range"></div>
+      <div class="cal" id="afBox">
+        <p><b style="color:var(--ink)">Camera autofocus</b>. Some Android phones report how far away they've focused. If yours is accurate, it can correct the depth model.</p>
+        <div class="range" id="afRows"></div>
+        <label class="check"><input type="checkbox" id="useAF" disabled> Correct distances with autofocus</label>
+        <p id="afNote">Start the camera to check this phone.</p>
+      </div>
       <div class="cal" id="cal">
         <p>Distances off? Tap something in the view, measure how far it really is, and enter it here. Every reading is scaled to match. Best done at about 40 cm.</p>
         <div class="row"><label class="calin">Tapped point is really <input type="number" id="calIn" inputmode="decimal" min="5" max="2000" step="1" placeholder="40"> cm</label>
@@ -127,7 +134,7 @@ function main(ORT_BASE) {
 const $ = id => document.getElementById(id);
 const msg = (t, err) => { $('msg').textContent = t; $('msg').className = err ? 'err' : ''; };
 const KEY = 'lens-sim-vision-v1';
-const DEF = { q: 1, scale: 1, sph: -2, cyl: 0, axis: 180, age: 30, pupil: 4, mode: 'split', zoom: 1, dist: 35, fov: 67, showDepth: false, perAcc: true };
+const DEF = { useAF: false, q: 1, scale: 1, sph: -2, cyl: 0, axis: 180, age: 30, pupil: 4, mode: 'split', zoom: 1, dist: 35, fov: 67, showDepth: false, perAcc: true };
 let P = { ...DEF };
 try { Object.assign(P, JSON.parse(localStorage.getItem(KEY) || '{}')); } catch (e) {}
 const save = () => { try { localStorage.setItem(KEY, JSON.stringify(P)); } catch (e) {} };
@@ -273,6 +280,10 @@ gl.uniform1i(U.uCam, 0); gl.uniform1i(U.uDepth, 1);
 const SRC = { el: null, w: 0, h: 0, ready: false, live: false };
 let frames = 0, fpsT = performance.now(), viewFps = 0;
 let dirty = true, split = 0.5, hasDepth = false, stream = null;
+// autofocus: Chrome on Android may report the lens focus distance (metres) via MediaStreamTrack settings
+const AF = { track: null, caps: null, fd: null, centre: null, scale: 1 };
+const afOn = () => !!(P.useAF && SRC.live && AF.caps && AF.caps.focusDistance);
+const depthScale = () => afOn() ? AF.scale : P.scale;
 const DEP = { d: null, w: 0, h: 0 };   // smoothed focus demand (dioptres), CPU copy for the probe
 let probe = null;                      // [x, y] in CSS px of the stage
 
@@ -346,8 +357,22 @@ async function depthOnce() {
   for (let i = 0; i < n; i++) for (let c = 0; c < 3; c++) f[c * n + i] = (px[i * 4 + c] / 255 - MEAN[c]) / STD[c];
   const t0 = performance.now(); const out = await s.run({ pixel_values: new ort.Tensor('float32', f, [1, 3, h, w]) }); depthMs = depthMs ? depthMs * 0.8 + (performance.now() - t0) * 0.2 : performance.now() - t0;
   const m = out.predicted_depth.data;
+  { // model distance at the frame centre (median of a patch), where autofocus usually looks
+    const r = Math.max(2, Math.round(w / 20)), v = [];
+    for (let y = (h >> 1) - r; y <= (h >> 1) + r; y++) for (let x = (w >> 1) - r; x <= (w >> 1) + r; x++) v.push(m[y * w + x]);
+    v.sort((a, b) => a - b); AF.centre = v[v.length >> 1];
+  }
+  if (AF.track && SRC.live) {
+    const fd = AF.track.getSettings().focusDistance, rg = AF.caps.focusDistance || {};
+    AF.fd = typeof fd === 'number' && isFinite(fd) && fd > 0 ? fd : null;
+    // only trust focus that isn't parked at either end of the lens range
+    const usable = AF.fd && (!rg.max || AF.fd < rg.max * 0.9) && (!rg.min || AF.fd > rg.min * 1.1) && AF.fd < 10;
+    if (usable && AF.centre > 0) AF.scale = Math.exp(Math.log(AF.scale) * 0.7 + Math.log(Math.min(5, Math.max(0.2, AF.fd / AF.centre))) * 0.3);
+    renderAF(usable);
+  }
+  const sc_ = depthScale();
   const fresh = !DEP.d || DEP.w !== w || DEP.h !== h; if (fresh) { DEP.d = new Float32Array(n); DEP.w = w; DEP.h = h; }
-  for (let i = 0; i < n; i++) { const D = 1 / Math.max(m[i] * P.scale, 0.05); DEP.d[i] = fresh || !SRC.live ? D : DEP.d[i] * 0.4 + D * 0.6; }   // light smoothing in dioptres
+  for (let i = 0; i < n; i++) { const D = 1 / Math.max(m[i] * sc_, 0.05); DEP.d[i] = fresh || !SRC.live ? D : DEP.d[i] * 0.4 + D * 0.6; }   // light smoothing in dioptres
   gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, depTex);
   gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
   gl.texImage2D(gl.TEXTURE_2D, 0, gl.R16F, w, h, 0, gl.RED, gl.FLOAT, DEP.d);
@@ -360,7 +385,7 @@ async function depthLoop() {
     const start = performance.now();
     if (SRC.el.videoWidth) { try { await depthOnce(); n++; } catch (e) { msg('Depth error: ' + e.message, true); return; } }
     if (performance.now() - t0 > 1000) {
-      msg('Live · view ' + viewFps + ' fps · depth ' + (n * 1000 / (performance.now() - t0)).toFixed(1) + ' fps (' + Math.round(depthMs) + ' ms each). Tap to measure.');
+      msg('Live · view ' + viewFps + ' fps · depth ' + (n * 1000 / (performance.now() - t0)).toFixed(1) + ' fps (' + Math.round(depthMs) + ' ms each)' + (AF.fd ? ' · focus ' + fmtCM(AF.fd) : '') + '. Tap to measure.');
       n = 0; t0 = performance.now();
     }
     await new Promise(r => setTimeout(r, Math.max(4, DEPTH_MIN_MS - (performance.now() - start))));
@@ -370,9 +395,10 @@ async function depthLoop() {
 // ---------- sources ----------
 function setSource(el, w, h, live) { SRC.el = el; SRC.w = w; SRC.h = h; SRC.ready = true; SRC.live = live; $('empty').hidden = true; hasDepth = false; DEP.d = null; dirty = true; changed(); }
 $('cam').addEventListener('click', async () => {
-  if (SRC.live) { SRC.live = false; stream && stream.getTracks().forEach(t => t.stop()); $('cam').textContent = 'Start camera'; msg('Camera stopped'); return; }
+  if (SRC.live) { SRC.live = false; stream && stream.getTracks().forEach(t => t.stop()); $('cam').textContent = 'Start camera'; $('afMark').hidden = true; msg('Camera stopped'); return; }
   try { stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment', width: { ideal: 1280 }, height: { ideal: 960 } }, audio: false }); }
   catch (e) { msg('Camera blocked (' + (e.name || 'error') + '). Use Take a photo instead.', true); return; }
+  await setupAF(stream.getVideoTracks()[0]);
   const v = document.createElement('video'); v.playsInline = true; v.muted = true; v.srcObject = stream; await v.play();
   setSource(v, v.videoWidth, v.videoHeight, true); $('cam').textContent = 'Stop camera';
   msg('Starting depth…'); depthLoop();
@@ -416,6 +442,34 @@ function updateProbe() {
   $('probe').hidden = false; $('ring').hidden = false; $('ring').style.left = x + 'px'; $('ring').style.top = y + 'px';
 }
 
+async function setupAF(track) {
+  AF.track = null; AF.caps = null; AF.fd = null; AF.scale = P.scale;
+  const caps = track.getCapabilities ? track.getCapabilities() : {};
+  AF.caps = caps;
+  if (caps.focusMode && caps.focusMode.includes('continuous')) { try { await track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }); } catch (e) {} }
+  if (caps.focusDistance) AF.track = track;
+  $('useAF').disabled = !caps.focusDistance;
+  renderAF(false);
+}
+function renderAF(usable) {
+  const rows = [], rg = AF.caps && AF.caps.focusDistance;
+  if (!AF.caps) return;
+  if (!rg) {
+    $('afNote').textContent = 'This phone\'s browser does not report focus distance' + (AF.caps.focusMode ? ' (focus modes: ' + AF.caps.focusMode.join(', ') + ').' : '.') + ' Use calibration below instead.';
+    $('afRows').textContent = ''; $('afMark').hidden = true; return;
+  }
+  rows.push(['Lens focus range', fmtCM(rg.min) + ' to ' + fmtCM(rg.max)]);
+  rows.push(['Camera focused at', AF.fd ? fmtCM(AF.fd) + (usable ? '' : ' (at end of range, ignored)') : 'not reported yet']);
+  rows.push(['Depth model, centre', AF.centre ? fmtCM(AF.centre * P.scale) : '–']);
+  if (afOn()) rows.push(['Correction applied', '× ' + AF.scale.toFixed(2)]);
+  $('afRows').textContent = '';
+  for (const [k, v] of rows) { const d = document.createElement('div'), a = document.createElement('span'), b = document.createElement('b'); a.textContent = k; b.textContent = v; d.append(a, b); $('afRows').append(d); }
+  $('afNote').textContent = 'Check it first: point the centre of the view (dashed box) at something a tape-measured distance away and compare "Camera focused at" with the truth.';
+  $('afMark').hidden = !SRC.live;
+}
+const fmtCM = m => m == null ? '–' : !isFinite(m) || m > 50 ? 'infinity' : m >= 1 ? m.toFixed(2) + ' m' : Math.round(m * 100) + ' cm';
+$('useAF').addEventListener('change', e => { P.useAF = e.target.checked; save(); renderAF(false); });
+$('useAF').checked = !!P.useAF;
 function rescaleDepth(ratio) {   // demand scales inversely with distance
   if (!DEP.d) return;
   for (let i = 0; i < DEP.d.length; i++) DEP.d[i] /= ratio;
@@ -423,7 +477,7 @@ function rescaleDepth(ratio) {   // demand scales inversely with distance
   gl.texImage2D(gl.TEXTURE_2D, 0, gl.R16F, DEP.w, DEP.h, 0, gl.RED, gl.FLOAT, DEP.d);
   dirty = true; updateProbe();
 }
-function calNote() { $('calNote').textContent = P.scale === 1 ? 'Not calibrated.' : 'Calibrated: readings × ' + P.scale.toFixed(2) + '.'; }
+function calNote() { $('calNote').textContent = (P.scale === 1 ? 'Not calibrated.' : 'Calibrated: readings × ' + P.scale.toFixed(2) + '.') + (afOn() ? ' Autofocus correction is on and takes priority.' : ''); }
 $('calBtn').addEventListener('click', () => {
   const real = +$('calIn').value / 100;
   if (!probe || !DEP.d) { $('calNote').textContent = 'Tap a point in the view first.'; return; }
