@@ -57,6 +57,8 @@ details{margin-top:12px}summary{cursor:pointer;font-weight:600;min-height:44px;d
 #msg{font-size:14px;color:var(--mute);margin:8px 0 0;min-height:1.5em}#msg.err{color:var(--red)}
 .bar{height:5px;background:var(--line);border-radius:3px;overflow:hidden;margin-top:8px}.bar i{display:block;height:100%;width:0;background:var(--red);transition:width .2s}
 .note{font-size:13px;color:var(--mute);max-width:70ch;margin:14px 0 0}
+.cal{margin-top:12px;border-top:1px solid var(--line);padding-top:10px;font-size:14px}.cal p{margin:0 0 8px;color:var(--mute)}#calNote{margin:8px 0 0}
+.calin{display:flex;align-items:center;gap:8px}.calin input{width:5.5em;font:16px Inter,sans-serif;min-height:44px;border-radius:8px;border:1px solid var(--line);background:var(--panel);color:var(--ink);padding:0 10px}
 .check{display:flex;gap:10px;align-items:center;min-height:44px;font-size:15px}.check input{width:20px;height:20px;accent-color:var(--red)}
 </style>
 </head>
@@ -91,6 +93,12 @@ details{margin-top:12px}summary{cursor:pointer;font-weight:600;min-height:44px;d
       <div class="chips" id="presets"></div>
 
       <div class="range" id="range"></div>
+      <div class="cal" id="cal">
+        <p>Distances off? Tap something in the view, measure how far it really is, and enter it here. Every reading is scaled to match. Best done at about 40 cm.</p>
+        <div class="row"><label class="calin">Tapped point is really <input type="number" id="calIn" inputmode="decimal" min="5" max="2000" step="1" placeholder="40"> cm</label>
+        <button class="btn" id="calBtn">Calibrate</button><button class="btn" id="calReset">Reset</button></div>
+        <p id="calNote"></p>
+      </div>
 
       <label class="sl"><span>Zoom <output id="zoomO"></output></span><input type="range" id="zoom" min="1" max="8" step="0.1"></label>
       <div class="row" style="margin-top:6px"><button class="btn" id="truescale">True scale</button><span style="font-size:13px;color:var(--mute)" id="tsNote"></span></div>
@@ -100,10 +108,11 @@ details{margin-top:12px}summary{cursor:pointer;font-weight:600;min-height:44px;d
         <label class="sl"><span>Pupil size <output id="pupilO"></output></span><input type="range" id="pupil" min="2" max="7" step="0.5"></label>
         <label class="sl"><span>Your distance from the screen <output id="distO"></output></span><input type="range" id="dist" min="20" max="60" step="1"></label>
         <label class="sl"><span>Camera field of view, long side <output id="fovO"></output></span><input type="range" id="fov" min="45" max="100" step="1"></label>
+        <label class="sl"><span>Render resolution</span><select id="q" style="font:500 16px Inter,sans-serif;min-height:44px;border-radius:8px;border:1px solid var(--line);background:var(--panel);color:var(--ink);padding:0 10px"><option value="0.6">Fast (lower detail)</option><option value="1">Normal</option><option value="1.5">Sharp (slower)</option></select></label>
         <label class="check"><input type="checkbox" id="showDepth"> Show the depth map instead</label>
         <label class="check"><input type="checkbox" id="perAcc" checked> Assume the eye refocuses on whatever it looks at</label>
       </details>
-      <p class="note">An illustration, not a diagnosis. Blur is computed from prescription, age, pupil size and estimated distance (±10–20%). It leaves out the eye's other imperfections and how the brain adapts. You need to see this screen sharply yourself, so wear your own glasses. At 1× zoom the scene is shrunk to fit the screen, so blur looks smaller than in real life; True scale zooms until things match their real size.</p>
+      <p class="note">An illustration, not a diagnosis. Blur is computed from prescription, age, pupil size and estimated distance (±10–20%; unreliable closer than about 25 cm, where the camera can't focus either). It leaves out the eye's other imperfections and how the brain adapts. You need to see this screen sharply yourself, so wear your own glasses. At 1× zoom the scene is shrunk to fit the screen, so blur looks smaller than in real life; True scale zooms until things match their real size.</p>
     </section>
   </div>
 </main>
@@ -118,7 +127,7 @@ function main(ORT_BASE) {
 const $ = id => document.getElementById(id);
 const msg = (t, err) => { $('msg').textContent = t; $('msg').className = err ? 'err' : ''; };
 const KEY = 'lens-sim-vision-v1';
-const DEF = { sph: -2, cyl: 0, axis: 180, age: 30, pupil: 4, mode: 'split', zoom: 1, dist: 35, fov: 67, showDepth: false, perAcc: true };
+const DEF = { q: 1, scale: 1, sph: -2, cyl: 0, axis: 180, age: 30, pupil: 4, mode: 'split', zoom: 1, dist: 35, fov: 67, showDepth: false, perAcc: true };
 let P = { ...DEF };
 try { Object.assign(P, JSON.parse(localStorage.getItem(KEY) || '{}')); } catch (e) {}
 const save = () => { try { localStorage.setItem(KEY, JSON.stringify(P)); } catch (e) {} };
@@ -174,6 +183,7 @@ const PRESETS = [
 for (const [t, v] of PRESETS) { const b = document.createElement('button'); b.textContent = t; b.addEventListener('click', () => { Object.assign(P, v); changed(); }); $('presets').append(b); }
 document.querySelectorAll('.seg button').forEach(b => b.addEventListener('click', () => { P.mode = b.dataset.mode; changed(); }));
 for (const k of ['zoom', 'pupil', 'dist', 'fov']) $(k).addEventListener('input', e => { P[k] = +e.target.value; changed(); });
+$('q').addEventListener('change', e => { P.q = +e.target.value; resize(); changed(); });
 for (const k of ['showDepth', 'perAcc']) $(k).addEventListener('change', e => { P[k] = e.target.checked; changed(); });
 $('truescale').addEventListener('click', () => { const z = trueScaleZoom(); if (z) { P.zoom = Math.min(8, Math.round(z * 10) / 10); changed(); } });
 
@@ -182,7 +192,7 @@ function changed() {
   document.querySelectorAll('.seg button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.mode === P.mode)));
   for (const k of ['zoom', 'pupil', 'dist', 'fov']) $(k).value = P[k];
   $('zoomO').textContent = P.zoom.toFixed(1) + '×'; $('pupilO').textContent = P.pupil + ' mm'; $('distO').textContent = P.dist + ' cm'; $('fovO').textContent = P.fov + '°';
-  $('showDepth').checked = P.showDepth; $('perAcc').checked = P.perAcc;
+  $('q').value = String(P.q); $('showDepth').checked = P.showDepth; $('perAcc').checked = P.perAcc;
   const u = sharpRange(dfar(false)), c = sharpRange(dfar(true)), amp = amplitude(P.age);
   $('range').innerHTML = '';
   for (const [k, v] of [['Sharp without glasses', u.text], ['Sharp with these glasses', c.text], ['Focusing power at ' + P.age, amp.toFixed(1) + ' D' + (amp < 2 ? ', needs reading help' : '')]]) {
@@ -207,7 +217,7 @@ uniform sampler2D uCam, uDepth;
 uniform vec2 uRes; uniform vec4 uMap; uniform float uPxPerRad, uAmp, uPupil, uTol, uMaxR, uSplit, uHasDepth;
 uniform vec2 uDfU, uDfC, uAxis; uniform int uMode, uShowDepth, uPerAcc;
 out vec4 o;
-const int N = 56;
+const int NMAX = 48;
 vec3 lin(vec3 c){ return pow(c, vec3(2.2)); }
 vec3 srgb(vec3 c){ return pow(c, vec3(1.0/2.2)); }
 float demand(vec2 cuv){ return uHasDepth > .5 ? texture(uDepth, cuv).r : 0.; }
@@ -235,8 +245,10 @@ void main(){
   vec2 u = uAxis, v = vec2(-u.y, u.x);
   float rot = fract(52.9829189 * fract(dot(px, vec2(.06711056, .00583715)))) * 6.2831853;
   vec3 sum = c0; float ws = 1.;
-  for (int i = 0; i < N; i++) {
-    float fi = float(i), t = sqrt((fi + .5) / float(N)), a = fi * 2.3999632 + rot;
+  int n = int(clamp(3.14159 * max(r.x, .5) * max(r.y, .5) / 3., 6., float(NMAX)));   // about one sample per 3 px of blur area
+  for (int i = 0; i < NMAX; i++) {
+    if (i >= n) break;
+    float fi = float(i), t = sqrt((fi + .5) / float(n)), a = fi * 2.3999632 + rot;
     vec2 q = t * vec2(cos(a), sin(a));
     vec2 off = u * q.x * r.x + v * q.y * r.y;
     vec2 cuv2 = uMap.xy + (px + off) / uRes * uMap.zw;
@@ -259,6 +271,7 @@ const camTex = mkTex(), depTex = mkTex();
 gl.uniform1i(U.uCam, 0); gl.uniform1i(U.uDepth, 1);
 
 const SRC = { el: null, w: 0, h: 0, ready: false, live: false };
+let frames = 0, fpsT = performance.now(), viewFps = 0;
 let dirty = true, split = 0.5, hasDepth = false, stream = null;
 const DEP = { d: null, w: 0, h: 0 };   // smoothed focus demand (dioptres), CPU copy for the probe
 let probe = null;                      // [x, y] in CSS px of the stage
@@ -293,11 +306,13 @@ function render() {
     const a = P.axis * Math.PI / 180; gl.uniform2f(U.uAxis, Math.cos(a), Math.sin(a));   // TABO axis, seen by the wearer, y down
     gl.uniform1i(U.uMode, P.mode === 'cor' ? 1 : P.mode === 'split' ? 2 : 0); gl.uniform1i(U.uShowDepth, P.showDepth ? 1 : 0); gl.uniform1i(U.uPerAcc, P.perAcc ? 1 : 0);
     gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, depTex);
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.drawArrays(gl.TRIANGLES, 0, 3); frames++;
   }
+  const now = performance.now(); if (now - fpsT > 1000) { viewFps = Math.round(frames * 1000 / (now - fpsT)); frames = 0; fpsT = now; }
   requestAnimationFrame(render);
 }
-const ro = new ResizeObserver(() => { const dpr = Math.min(devicePixelRatio || 1, 1.5); cv.width = Math.round(cv.clientWidth * dpr); cv.height = Math.round(cv.clientHeight * dpr); dirty = true; changed(); });
+function resize() { const dpr = Math.min(devicePixelRatio || 1, P.q); cv.width = Math.round(cv.clientWidth * dpr); cv.height = Math.round(cv.clientHeight * dpr); dirty = true; }
+const ro = new ResizeObserver(() => { resize(); changed(); });
 ro.observe(cv);
 
 // ---------- depth ----------
@@ -332,16 +347,23 @@ async function depthOnce() {
   const t0 = performance.now(); const out = await s.run({ pixel_values: new ort.Tensor('float32', f, [1, 3, h, w]) }); depthMs = depthMs ? depthMs * 0.8 + (performance.now() - t0) * 0.2 : performance.now() - t0;
   const m = out.predicted_depth.data;
   const fresh = !DEP.d || DEP.w !== w || DEP.h !== h; if (fresh) { DEP.d = new Float32Array(n); DEP.w = w; DEP.h = h; }
-  for (let i = 0; i < n; i++) { const D = 1 / Math.max(m[i], 0.1); DEP.d[i] = fresh || !SRC.live ? D : DEP.d[i] * 0.4 + D * 0.6; }   // light smoothing in dioptres
+  for (let i = 0; i < n; i++) { const D = 1 / Math.max(m[i] * P.scale, 0.05); DEP.d[i] = fresh || !SRC.live ? D : DEP.d[i] * 0.4 + D * 0.6; }   // light smoothing in dioptres
   gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, depTex);
   gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
   gl.texImage2D(gl.TEXTURE_2D, 0, gl.R16F, w, h, 0, gl.RED, gl.FLOAT, DEP.d);
   hasDepth = true; dirty = true; updateProbe();
 }
+const DEPTH_MIN_MS = 125;   // at most 8 depth updates a second
 async function depthLoop() {
+  let n = 0, t0 = performance.now();
   while (SRC.live) {
-    if (SRC.el.videoWidth) { try { await depthOnce(); msg('Live. Depth ' + Math.round(1000 / Math.max(depthMs, 1)) + ' fps. Tap the view to measure a point.'); } catch (e) { msg('Depth error: ' + e.message, true); return; } }
-    await new Promise(r => setTimeout(r, 16));
+    const start = performance.now();
+    if (SRC.el.videoWidth) { try { await depthOnce(); n++; } catch (e) { msg('Depth error: ' + e.message, true); return; } }
+    if (performance.now() - t0 > 1000) {
+      msg('Live · view ' + viewFps + ' fps · depth ' + (n * 1000 / (performance.now() - t0)).toFixed(1) + ' fps (' + Math.round(depthMs) + ' ms each). Tap to measure.');
+      n = 0; t0 = performance.now();
+    }
+    await new Promise(r => setTimeout(r, Math.max(4, DEPTH_MIN_MS - (performance.now() - start))));
   }
 }
 
@@ -349,7 +371,7 @@ async function depthLoop() {
 function setSource(el, w, h, live) { SRC.el = el; SRC.w = w; SRC.h = h; SRC.ready = true; SRC.live = live; $('empty').hidden = true; hasDepth = false; DEP.d = null; dirty = true; changed(); }
 $('cam').addEventListener('click', async () => {
   if (SRC.live) { SRC.live = false; stream && stream.getTracks().forEach(t => t.stop()); $('cam').textContent = 'Start camera'; msg('Camera stopped'); return; }
-  try { stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment', width: { ideal: 1920 }, height: { ideal: 1440 } }, audio: false }); }
+  try { stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment', width: { ideal: 1280 }, height: { ideal: 960 } }, audio: false }); }
   catch (e) { msg('Camera blocked (' + (e.name || 'error') + '). Use Take a photo instead.', true); return; }
   const v = document.createElement('video'); v.playsInline = true; v.muted = true; v.srcObject = stream; await v.play();
   setSource(v, v.videoWidth, v.videoHeight, true); $('cam').textContent = 'Stop camera';
@@ -376,12 +398,17 @@ $('stage').addEventListener('pointerdown', e => {
 });
 $('stage').addEventListener('pointermove', e => { if (!dragging) return; const r = cv.getBoundingClientRect(); split = Math.min(0.95, Math.max(0.05, (e.clientX - r.left) / r.width)); dirty = true; });
 $('stage').addEventListener('pointerup', () => { dragging = false; });
-function updateProbe() {
-  if (!probe || !SRC.ready || !DEP.d) { $('probe').hidden = $('ring').hidden = true; return; }
+function probeDemand() {   // median demand in a small patch around the tapped point
   const [x, y] = probe, W = cv.clientWidth, H = cv.clientHeight, g = geometry();
   const cu = g.map[0] + x / W * g.map[2], cvv = g.map[1] + y / H * g.map[3];
-  const i = Math.min(DEP.h - 1, Math.max(0, Math.round(cvv * (DEP.h - 1)))) * DEP.w + Math.min(DEP.w - 1, Math.max(0, Math.round(cu * (DEP.w - 1))));
-  const D = DEP.d[i], corr = P.mode === 'cor' || (P.mode === 'split' && x > split * W), df = dfar(corr), amp = amplitude(P.age);
+  const cx = Math.round(cu * (DEP.w - 1)), cy = Math.round(cvv * (DEP.h - 1)), v = [];
+  for (let yy = cy - 2; yy <= cy + 2; yy++) for (let xx = cx - 2; xx <= cx + 2; xx++) if (xx >= 0 && yy >= 0 && xx < DEP.w && yy < DEP.h) v.push(DEP.d[yy * DEP.w + xx]);
+  v.sort((a, b) => a - b); return v[v.length >> 1];
+}
+function updateProbe() {
+  if (!probe || !SRC.ready || !DEP.d) { $('probe').hidden = $('ring').hidden = true; return; }
+  const [x, y] = probe, W = cv.clientWidth;
+  const D = probeDemand(), corr = P.mode === 'cor' || (P.mode === 'split' && x > split * W), df = dfar(corr), amp = amplitude(P.age);
   const acc = P.perAcc ? Math.min(amp, Math.max(0, D - (df[0] + df[1]) / 2)) : Math.min(amp, Math.max(0, -(df[0] + df[1]) / 2));
   const e = df.map(v => Math.max(0, Math.abs(D - v - acc) - TOL)), arc = e.map(v => P.pupil / 1000 * v * 3437.7);
   const blur = arc[0] < 0.5 && arc[1] < 0.5 ? 'sharp' : Math.abs(arc[0] - arc[1]) < 1 ? 'blur ' + Math.round(Math.max(...arc)) + ' arcmin' : 'blur ' + Math.round(arc[0]) + ' × ' + Math.round(arc[1]) + ' arcmin (streaked)';
@@ -389,6 +416,23 @@ function updateProbe() {
   $('probe').hidden = false; $('ring').hidden = false; $('ring').style.left = x + 'px'; $('ring').style.top = y + 'px';
 }
 
+function rescaleDepth(ratio) {   // demand scales inversely with distance
+  if (!DEP.d) return;
+  for (let i = 0; i < DEP.d.length; i++) DEP.d[i] /= ratio;
+  gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, depTex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.R16F, DEP.w, DEP.h, 0, gl.RED, gl.FLOAT, DEP.d);
+  dirty = true; updateProbe();
+}
+function calNote() { $('calNote').textContent = P.scale === 1 ? 'Not calibrated.' : 'Calibrated: readings × ' + P.scale.toFixed(2) + '.'; }
+$('calBtn').addEventListener('click', () => {
+  const real = +$('calIn').value / 100;
+  if (!probe || !DEP.d) { $('calNote').textContent = 'Tap a point in the view first.'; return; }
+  if (!(real >= 0.05 && real <= 20)) { $('calNote').textContent = 'Enter a distance between 5 and 2000 cm.'; return; }
+  const shown = 1 / probeDemand(); if (!(shown > 0)) return;
+  const ratio = real / shown; P.scale = Math.min(5, Math.max(0.2, P.scale * ratio)); save(); rescaleDepth(ratio); calNote();
+});
+$('calReset').addEventListener('click', () => { const ratio = 1 / P.scale; P.scale = 1; save(); rescaleDepth(ratio); calNote(); });
+calNote();
 changed(); requestAnimationFrame(render);
 msg('Ready. Start the camera or take a photo.');
 }
