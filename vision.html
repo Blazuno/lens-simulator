@@ -121,7 +121,7 @@ details{margin-top:12px}summary{cursor:pointer;font-weight:600;min-height:44px;d
         <label class="check"><input type="checkbox" id="showDepth"> Show the depth map instead</label>
         <label class="check"><input type="checkbox" id="perAcc" checked> Assume the eye refocuses on whatever it looks at</label>
       </details>
-      <p class="note" id="ver">Version 9 · focus sweep 3</p>
+      <p class="note" id="ver">Version 10 · focus sweep 4</p>
       <p class="note">An illustration, not a diagnosis. Blur is computed from prescription, age, pupil size and estimated distance (±10–20%; unreliable closer than about 25 cm, where the camera can't focus either). It leaves out the eye's other imperfections and how the brain adapts. You need to see this screen sharply yourself, so wear your own glasses. At 1× zoom the scene is shrunk to fit the screen, so blur looks smaller than in real life; True scale zooms until things match their real size.</p>
     </section>
   </div>
@@ -451,7 +451,6 @@ async function setupAF(track) {
   AF.track = null; AF.caps = null; AF.fd = null; AF.scale = P.scale;
   const caps = track.getCapabilities ? track.getCapabilities() : {};
   AF.caps = caps;
-  if (caps.focusMode && caps.focusMode.includes('continuous')) { try { await withTimeout(track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }), 2500, 'autofocus'); } catch (e) {} }
   if (caps.focusDistance) AF.track = track;
   $('useAF').disabled = !caps.focusDistance;
   $('sweep').disabled = !(caps.focusDistance && caps.focusMode && caps.focusMode.includes('manual'));
@@ -519,12 +518,8 @@ async function sharpAt(D, i, total) {
   const a = centreSharpness(); await newFrames(1, 1000); const b = centreSharpness();
   return Math.max(a, b);
 }
-async function restoreAF() {
-  AF.lastD = null;
-  try { await setFocus({ focusMode: 'continuous' }, 'restoring autofocus'); return true; } catch (e) { return false; }
-}
 async function restartCamera() {   // last resort when the stream has died
-  swLog('The camera stalled; restarting it…');
+  swLog('Restarting the camera to bring autofocus back…'); AF.lastD = null;
   SRC.live = false; stream && stream.getTracks().forEach(t => t.stop());
   await new Promise(r => setTimeout(r, 300));
   await withTimeout(startCamera(), 8000, 'restarting the camera');
@@ -534,8 +529,11 @@ $('sweep').addEventListener('click', async () => {
   if (!SRC.live || !AF.track) return;
   const rg = AF.caps.focusDistance, Dhi = Math.min(1 / rg.min, 9), Dlo = Math.max(1 / rg.max, 0.25);
   const NC = 9, NF = 4, TOTAL = NC + NF;
-  AF.sweeping = true; SW.cancel = false; $('sweep').textContent = 'Cancel sweep'; const t0 = performance.now();
-  let stalled = false;
+  // the model's centre reading from before the sweep, so nothing afterwards depends on the camera
+  const centreRaw = AF.centre;
+  if (!(centreRaw > 0)) { swLog('Wait for the depth map to appear, then try again.'); return; }
+  AF.sweeping = true; SW.cancel = false; AF.lastD = null; $('sweep').textContent = 'Cancel sweep'; const t0 = performance.now();
+  let result = '';
   try {
     const coarse = [];
     for (let i = 0; i < NC; i++) { const D = Dlo + (Dhi - Dlo) * i / (NC - 1); coarse.push([D, await sharpAt(D, i, TOTAL)]); }
@@ -557,21 +555,20 @@ $('sweep').addEventListener('click', async () => {
     const q = (x1 - x0) * (y1 - y2) - (x1 - x2) * (y1 - y0);
     const Dbest = den < 0 && Math.abs(q) > 1e-12 ? x1 - 0.5 * ((x1 - x0) ** 2 * (y1 - y2) - (x1 - x2) ** 2 * (y1 - y0)) / q : x1;
     const dist = 1 / Math.min(Dhi, Math.max(Dlo, isFinite(Dbest) ? Dbest : x1));
-    swLog('Restoring autofocus…'); await restoreAF();
-    AF.sweeping = false;
-    await newFrames(5, 2500); await depthOnce();
-    const ratio = dist / (AF.centre * P.scale);
-    P.scale = Math.min(5, Math.max(0.2, P.scale * ratio)); save(); rescaleDepth(ratio); calNote();
+    const newScale = Math.min(5, Math.max(0.2, dist / centreRaw)), ratio = newScale / P.scale;
+    P.scale = newScale; save(); rescaleDepth(ratio); calNote();
     AF.sweepResult = fmtCM(dist) + ' (model now × ' + P.scale.toFixed(2) + ')';
-    swLog('Centre measured at ' + fmtCM(dist) + ' in ' + ((performance.now() - t0) / 1000).toFixed(1) + ' s. Depth model calibrated to match. Check it once against a tape measure.');
+    result = 'Centre measured at ' + fmtCM(dist) + ' in ' + ((performance.now() - t0) / 1000).toFixed(1) + ' s. Depth model calibrated to match. Check it once against a tape measure.';
   } catch (e) {
-    stalled = /stopped sending frames|took longer/.test(e.message);
-    const at = $('sweepNote').textContent;
-    if (!stalled) await restoreAF();
-    swLog(e.message === 'cancelled' ? 'Sweep cancelled.' : 'Focus sweep failed: ' + e.message + '.' + (stalled ? ' (Last step: ' + at + ')' : ''));
+    const at = $('sweepNote').textContent, stalled = /stopped sending frames|took longer/.test(e.message);
+    result = e.message === 'cancelled' ? 'Sweep cancelled.' : 'Focus sweep failed: ' + e.message + '.' + (stalled ? ' (Last step: ' + at + ')' : '');
   }
   AF.sweeping = false; $('sweep').textContent = 'Measure centre by focus sweep'; renderAF(true);
-  if (stalled) { const note = $('sweepNote').textContent; try { await restartCamera(); swLog(note + ' Camera restarted. This phone may not support manual focus from the browser; use calibration instead.'); } catch (e) { swLog(note + ' Could not restart the camera: ' + e.message); } }
+  // switching this camera back to autofocus can lock it up, so reopen it instead (a fresh camera starts in autofocus)
+  if (AF.lastD != null && SRC.live) {
+    try { await restartCamera(); swLog(result); }
+    catch (e) { swLog(result + ' The camera did not restart (' + e.message + '); tap Stop camera, then Start camera.'); }
+  } else swLog(result);
 });
 function rescaleDepth(ratio) {   // demand scales inversely with distance
   if (!DEP.d) return;
