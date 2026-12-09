@@ -19,6 +19,17 @@ depth of focus, times pupil diameter gives the blur angle, which becomes an **el
 blur rotated by the axis (astigmatism), gathered in linear light in a WebGL2 shader.
 Axis uses the standard TABO convention as seen by the wearer.
 
+### Lens types
+
+"With glasses" applies a lens design on top of the distance prescription: single vision (distance or
+reading), flat-top 28 and executive bifocals, a 7×28 trifocal, standard and wide progressives, and an office
+progressive. Each screen pixel is a gaze direction, so it maps to a point on the lens (1 mm of lens ≈ 1/25 rad,
+i.e. 12 mm vertex + 13 mm to the eye's centre of rotation). The design gives the extra power at that point as
+a power vector; progressives also carry Minkwitz-style unwanted astigmatism on the lower sides (oblique axes).
+Prescription and lens astigmatism combine as power vectors (M, J0, J45). Zones with extra power magnify about
+their optical centre, which produces the bifocal image jump and the progressive's distortion. The models are
+illustrative approximations, not any manufacturer's design.
+
 At 1× the camera's ~50–67° field is shrunk onto a screen that covers ~11° of your view, so blur looks
 smaller than in life; **True scale** zooms to match (assumes 0.165 mm per CSS pixel and a chosen viewing
 distance).

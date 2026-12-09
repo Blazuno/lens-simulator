@@ -60,6 +60,10 @@ details{margin-top:12px}summary{cursor:pointer;font-weight:600;min-height:44px;d
 .note{font-size:13px;color:var(--mute);max-width:70ch;margin:14px 0 0}
 .cal{margin-top:12px;border-top:1px solid var(--line);padding-top:10px;font-size:14px}.cal p{margin:0 0 8px;color:var(--mute)}#calNote{margin:8px 0 0}
 .calin{display:flex;align-items:center;gap:8px}.calin input{width:5.5em;font:16px Inter,sans-serif;min-height:44px;border-radius:8px;border:1px solid var(--line);background:var(--panel);color:var(--ink);padding:0 10px}
+.lenses{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.lenses button{min-height:48px;border:1px solid var(--line);border-radius:10px;background:transparent;color:var(--ink);font:500 14px/1.2 Inter,sans-serif;padding:6px 10px;text-align:left;cursor:pointer}
+.lenses button small{display:block;color:var(--mute);font-size:13px}
+.lenses button[aria-pressed=true]{background:var(--ink);color:var(--bg)}.lenses button[aria-pressed=true] small{color:inherit;opacity:.75}
 .check{display:flex;gap:10px;align-items:center;min-height:44px;font-size:15px}.check input{width:20px;height:20px;accent-color:var(--red)}
 </style>
 </head>
@@ -93,6 +97,12 @@ details{margin-top:12px}summary{cursor:pointer;font-weight:600;min-height:44px;d
       <div class="rx" id="rx"></div>
       <div class="chips" id="presets"></div>
 
+      <h2 style="margin-top:16px">Glasses</h2>
+      <div class="lenses" id="lenses" role="group" aria-label="Lens type"></div>
+      <label class="sl"><span>Screen centre looks through <output id="gazeO"></output></span><input type="range" id="gaze" min="-8" max="18" step="1"></label>
+      <label class="check"><input type="checkbox" id="lensMap"> Show the lens map (green = reading power, red = blurry side zones)</label>
+      <p class="note" style="margin-top:4px">The screen acts as the lens: its top is the top of the lens. To read through the lower zones, hold things low in the view, the way you'd lower your eyes rather than your head.</p>
+
       <div class="range" id="range"></div>
       <div class="cal" id="afBox">
         <p><b style="color:var(--ink)">Camera autofocus</b>. Some Android phones report how far away they've focused. If yours is accurate, it can correct the depth model.</p>
@@ -121,7 +131,7 @@ details{margin-top:12px}summary{cursor:pointer;font-weight:600;min-height:44px;d
         <label class="check"><input type="checkbox" id="showDepth"> Show the depth map instead</label>
         <label class="check"><input type="checkbox" id="perAcc" checked> Assume the eye refocuses on whatever it looks at</label>
       </details>
-      <p class="note" id="ver">Version 10 · focus sweep 4</p>
+      <p class="note" id="ver">Version 11 · lens types 1</p>
       <p class="note">An illustration, not a diagnosis. Blur is computed from prescription, age, pupil size and estimated distance (±10–20%; unreliable closer than about 25 cm, where the camera can't focus either). It leaves out the eye's other imperfections and how the brain adapts. You need to see this screen sharply yourself, so wear your own glasses. At 1× zoom the scene is shrunk to fit the screen, so blur looks smaller than in real life; True scale zooms until things match their real size.</p>
     </section>
   </div>
@@ -137,9 +147,12 @@ function main(ORT_BASE) {
 const $ = id => document.getElementById(id);
 const msg = (t, err) => { $('msg').textContent = t; $('msg').className = err ? 'err' : ''; };
 const KEY = 'lens-sim-vision-v1';
-const DEF = { useAF: false, q: 1, scale: 1, sph: -2, cyl: 0, axis: 180, age: 30, pupil: 4, mode: 'split', zoom: 1, dist: 35, fov: 67, showDepth: false, perAcc: true };
+const DEF = { lens: 'pal', add: 1.5, addAuto: true, gaze: 4, lensMap: false, useAF: false, q: 1, scale: 1, sph: -2, cyl: 0, axis: 180, age: 30, pupil: 4, mode: 'split', zoom: 1, dist: 35, fov: 67, showDepth: false, perAcc: true };
 let P = { ...DEF };
 try { Object.assign(P, JSON.parse(localStorage.getItem(KEY) || '{}')); } catch (e) {}
+// Add follows age unless set by hand (fills in for settings saved before lens types existed)
+const addForAge0 = age => age < 40 ? 0.75 : age < 45 ? 1 : age < 50 ? 1.25 : age < 55 ? 1.75 : age < 60 ? 2.25 : 2.5;
+if (P.addAuto) P.add = addForAge0(P.age);
 const save = () => { try { localStorage.setItem(KEY, JSON.stringify(P)); } catch (e) {} };
 const MM_PER_CSS_PX = 0.165;   // typical phone screen
 const TOL = 0.15;              // eye's own depth of focus, dioptres
@@ -147,11 +160,64 @@ const TOL = 0.15;              // eye's own depth of focus, dioptres
 // ---------- optics ----------
 const amplitude = age => Math.max(0, 18.5 - 0.3 * age);   // Hofstetter average accommodation, dioptres
 const fmtD = s => (s > 0 ? '+' : s < 0 ? '−' : '') + Math.abs(s).toFixed(2);
-// eye's far-point vergence per meridian [axis meridian, perpendicular meridian]
-function dfar(corrected) {
-  if (corrected) return [0, 0];
-  return [-P.sph, -(P.sph + P.cyl)];
+// Prescriptions as power vectors (Thibos): M = S + C/2, J0 = -C/2 cos 2a, J45 = -C/2 sin 2a. They add linearly.
+const toPV = (S, C, axDeg) => { const a = 2 * axDeg * Math.PI / 180; return [S + C / 2, -C / 2 * Math.cos(a), -C / 2 * Math.sin(a)]; };
+// residual error as a power vector -> eye's far-point vergence per meridian [axis meridian, perpendicular]
+const dfFromPV = r => { const J = Math.hypot(r[1], r[2]); return [-(r[0] + J), -(r[0] - J)]; };
+const addForAge = age => age < 40 ? 0.75 : age < 45 ? 1 : age < 50 ? 1.25 : age < 55 ? 1.75 : age < 60 ? 2.25 : 2.5;
+
+// ---------- lens designs ----------
+// Lens coordinates in mm, seen by the wearer: x right, y down, (0,0) = fitting cross / distance optical centre.
+// 1 mm on the lens = 1/25 rad of gaze (12 mm vertex + 13 mm to the eye's centre of rotation).
+const LENSES = [
+  { id: 'svd', name: 'Single vision', sub: 'distance only' },
+  { id: 'svr', name: 'Reading glasses', sub: 'near only' },
+  { id: 'ft28', name: 'Bifocal', sub: 'flat-top 28' },
+  { id: 'exec', name: 'Bifocal', sub: 'executive (full width)' },
+  { id: 'tri', name: 'Trifocal', sub: 'flat-top 7×28' },
+  { id: 'pal', name: 'Progressive', sub: 'standard' },
+  { id: 'palw', name: 'Progressive', sub: 'premium, wider zones' },
+  { id: 'office', name: 'Office progressive', sub: 'desk and reading' },
+];
+const LENS_IDX = Object.fromEntries(LENSES.map((l, i) => [l.id, i]));
+const SEG_TOP = 4;   // bifocal / trifocal segment line, mm below the fitting cross
+const sstep = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
+// Mirrors design() in the shader. Returns the lens's extra power over the distance Rx as a power vector, plus details.
+function lensAt(x, y) {
+  const A = P.add, id = P.lens, r = { pv: [0, 0, 0], cyl: 0, zone: 'top of the lens' };
+  if (id === 'svd') r.zone = 'distance lens';
+  else if (id === 'svr') { r.pv = [A, 0, 0]; r.zone = 'reading lens'; }
+  else if (id === 'ft28' || id === 'tri') {
+    const cy = id === 'ft28' ? SEG_TOP + 5 : SEG_TOP + 12;
+    if (y > SEG_TOP && Math.hypot(x, y - cy) < 14) {
+      if (id === 'tri' && y < SEG_TOP + 7) { r.pv = [A / 2, 0, 0]; r.zone = 'middle (intermediate) band'; }
+      else { r.pv = [A, 0, 0]; r.zone = 'reading segment'; }
+    }
+  } else if (id === 'exec') { if (y > SEG_TOP) { r.pv = [A, 0, 0]; r.zone = 'reading segment'; } }
+  else if (id === 'pal' || id === 'palw') {
+    const soft = id === 'palw', len = soft ? 17 : 14, t = Math.min(1, Math.max(0, y / len)), ramp = t * t * (3 - 2 * t);
+    const xc = -2.5 * ramp, hw = (soft ? 3.5 : 2.5) + ((soft ? 9 : 6.5) - (soft ? 3.5 : 2.5)) * ramp, rw = soft ? 8 : 4;
+    const Cu = (soft ? 0.8 : 1.1) * A * sstep(1, len * 0.6, y) * sstep(hw, hw + rw, Math.abs(x - xc));
+    const th = x - xc > 0 ? Math.PI / 4 : 3 * Math.PI / 4;
+    r.pv = [A * ramp, Cu / 2 * Math.cos(2 * th), Cu / 2 * Math.sin(2 * th)]; r.cyl = Cu;
+    r.zone = Cu > 0.5 ? 'blurry side zone' : ramp < 0.15 ? 'distance zone' : ramp > 0.85 ? 'reading zone' : 'corridor (in between)';
+  } else if (id === 'office') {
+    const M = Math.max(0, A - 1.25 * (1 - sstep(-12, 10, y))), Cu = 0.6 * sstep(5, 14, Math.abs(x)) * sstep(-6, 6, y);
+    const th = x > 0 ? Math.PI / 4 : 3 * Math.PI / 4;
+    r.pv = [M, Cu / 2 * Math.cos(2 * th), Cu / 2 * Math.sin(2 * th)]; r.cyl = Cu;
+    r.zone = Cu > 0.5 ? 'blurry side zone' : y < -2 ? 'top (screen distance)' : y > 6 ? 'reading zone' : 'middle';
+  }
+  return r;
 }
+// where to report "sharp range" for each design: [label, x, y] in lens mm
+const ZONES = {
+  svd: [['Whole lens', 0, 0]], svr: [['Whole lens', 0, 0]],
+  ft28: [['Top of lens', 0, -4], ['Reading segment', 0, 9]], exec: [['Top of lens', 0, -4], ['Reading segment', 0, 9]],
+  tri: [['Top of lens', 0, -4], ['Middle band', 0, 7.5], ['Bottom band', 0, 14]],
+  pal: [['Top (distance)', 0, -4], ['Corridor middle', -1.25, 7], ['Reading zone', -2.5, 16]],
+  palw: [['Top (distance)', 0, -4], ['Corridor middle', -1.25, 8.5], ['Reading zone', -2.5, 19]],
+  office: [['Top (screens)', 0, -8], ['Reading zone', 0, 10]],
+};
 function sharpRange(df) {
   const amp = amplitude(P.age), se = (df[0] + df[1]) / 2, lo = se, hi = se + amp;
   const astig = Math.abs(df[0] - df[1]) > 0.37;
@@ -168,6 +234,7 @@ const FIELDS = [
   { k: 'cyl', label: 'Cylinder', step: 0.25, min: -6, max: 0, f: v => v === 0 ? '0.00' : fmtD(v) },
   { k: 'axis', label: 'Axis', step: 5, min: 0, max: 180, f: v => v + '°' },
   { k: 'age', label: 'Age', step: 1, min: 5, max: 90, f: v => String(v) },
+  { k: 'add', label: 'Reading add', step: 0.25, min: 0.5, max: 3.5, f: v => fmtD(v) },
 ];
 const rx = $('rx');
 for (const F of FIELDS) {
@@ -177,7 +244,10 @@ for (const F of FIELDS) {
   const bump = d => {
     let v = Math.round((P[F.k] + d * F.step) * 100) / 100;
     if (F.k === 'axis') v = (v + 180) % 180 || 180; else v = Math.min(F.max, Math.max(F.min, v));
-    P[F.k] = v; changed();
+    P[F.k] = v;
+    if (F.k === 'add') P.addAuto = false;
+    if (F.k === 'age' && P.addAuto) P.add = addForAge(v);
+    changed();
   };
   dn.addEventListener('click', () => bump(-1)); up.addEventListener('click', () => bump(1));
   rx.append(el);
@@ -189,8 +259,16 @@ const PRESETS = [
   ['Astigmatism −2.00 × 45', { sph: 0, cyl: -2, axis: 45, age: 30 }],
   ['Reading age, 55', { sph: 0, cyl: 0, age: 55 }],
   ['−4.50 −1.25 × 20', { sph: -4.5, cyl: -1.25, axis: 20, age: 35 }],
+  ['Age 58 in progressives', { sph: -1, cyl: 0, age: 58, lens: 'pal', addAuto: true }],
+  ['Age 60 in bifocals', { sph: 1, cyl: 0, age: 60, lens: 'ft28', addAuto: true }],
 ];
-for (const [t, v] of PRESETS) { const b = document.createElement('button'); b.textContent = t; b.addEventListener('click', () => { Object.assign(P, v); changed(); }); $('presets').append(b); }
+for (const L of LENSES) {
+  const b = document.createElement('button'); b.dataset.lens = L.id; b.innerHTML = L.name + '<small>' + L.sub + '</small>';
+  b.addEventListener('click', () => { P.lens = L.id; if (P.mode === 'unc') P.mode = 'split'; changed(); }); $('lenses').append(b);
+}
+$('gaze').addEventListener('input', e => { P.gaze = +e.target.value; changed(); });
+$('lensMap').addEventListener('change', e => { P.lensMap = e.target.checked; changed(); });
+for (const [t, v] of PRESETS) { const b = document.createElement('button'); b.textContent = t; b.addEventListener('click', () => { Object.assign(P, v); if (P.addAuto) P.add = addForAge(P.age); changed(); }); $('presets').append(b); }
 document.querySelectorAll('.seg button').forEach(b => b.addEventListener('click', () => { P.mode = b.dataset.mode; changed(); }));
 for (const k of ['zoom', 'pupil', 'dist', 'fov']) $(k).addEventListener('input', e => { P[k] = +e.target.value; changed(); });
 $('q').addEventListener('change', e => { P.q = +e.target.value; resize(); changed(); });
@@ -203,15 +281,21 @@ function changed() {
   for (const k of ['zoom', 'pupil', 'dist', 'fov']) $(k).value = P[k];
   $('zoomO').textContent = P.zoom.toFixed(1) + '×'; $('pupilO').textContent = P.pupil + ' mm'; $('distO').textContent = P.dist + ' cm'; $('fovO').textContent = P.fov + '°';
   $('q').value = String(P.q); $('showDepth').checked = P.showDepth; $('perAcc').checked = P.perAcc;
-  const u = sharpRange(dfar(false)), c = sharpRange(dfar(true)), amp = amplitude(P.age);
+  document.querySelectorAll('#lenses button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.lens === P.lens)));
+  $('gaze').value = P.gaze; $('gazeO').textContent = P.gaze === 0 ? 'the fitting cross' : Math.abs(P.gaze) + ' mm ' + (P.gaze > 0 ? 'below' : 'above') + ' it';
+  $('lensMap').checked = P.lensMap;
+  const rxPV = toPV(P.sph, P.cyl, P.axis), amp = amplitude(P.age), lensName = LENSES[LENS_IDX[P.lens]];
+  const rows = [['Sharp without glasses', sharpRange(dfFromPV(rxPV)).text]];
+  for (const [label, zx, zy] of ZONES[P.lens]) rows.push([lensName.name + ', ' + label.toLowerCase(), sharpRange(dfFromPV(lensAt(zx, zy).pv.map(v => -v))).text]);
+  rows.push(['Focusing power at ' + P.age, amp.toFixed(1) + ' D' + (amp < 2 ? ', needs reading help' : '')]);
   $('range').innerHTML = '';
-  for (const [k, v] of [['Sharp without glasses', u.text], ['Sharp with these glasses', c.text], ['Focusing power at ' + P.age, amp.toFixed(1) + ' D' + (amp < 2 ? ', needs reading help' : '')]]) {
+  for (const [k, v] of rows) {
     const d = document.createElement('div'), a = document.createElement('span'), b = document.createElement('b'); a.textContent = k; b.textContent = v; d.append(a, b); $('range').append(d);
   }
   const z = trueScaleZoom(); $('tsNote').textContent = z ? 'about ' + z.toFixed(1) + '× here; digital zoom softens the picture' : '';
   const sp = P.mode === 'split';
   $('labL').hidden = !SRC.ready; $('labR').hidden = !SRC.ready || !sp;
-  $('labL').textContent = sp || P.mode === 'unc' ? 'Uncorrected' : 'With glasses';
+  $('labL').textContent = sp || P.mode === 'unc' ? 'Uncorrected' : lensName.name; $('labR').textContent = lensName.name;
   save(); dirty = true; updateProbe();
 }
 
@@ -222,10 +306,11 @@ if (!gl) { msg('This browser has no WebGL2, which the simulator needs.', true); 
 const VS = `#version 300 es
 in vec2 p; void main(){ gl_Position = vec4(p, 0., 1.); }`;
 const FS = `#version 300 es
+// (template: SEG_TOP is inlined)
 precision highp float;
 uniform sampler2D uCam, uDepth;
 uniform vec2 uRes; uniform vec4 uMap; uniform float uPxPerRad, uAmp, uPupil, uTol, uMaxR, uSplit, uHasDepth;
-uniform vec2 uDfU, uDfC, uAxis; uniform int uMode, uShowDepth, uPerAcc;
+uniform vec3 uRx; uniform float uAdd, uMmPerPx, uGaze; uniform int uMode, uShowDepth, uPerAcc, uLens, uLensMap;
 out vec4 o;
 const int NMAX = 48;
 vec3 lin(vec3 c){ return pow(c, vec3(2.2)); }
@@ -237,6 +322,43 @@ vec2 radii(float D, vec2 df){
   vec2 e = max(abs(vec2(D) - df - acc) - uTol, 0.);
   return min(.5 * uPupil * e * uPxPerRad, vec2(uMaxR));
 }
+// ---- lens designs (mirror lensAt() in JS). Lens mm, wearer's view, y down, (0,0) = fitting cross ----
+struct Lens { vec3 pv; float F; vec2 oc; float ld; float cyl; };   // extra power vector, magnifying power and centre, distance to a visible line, unwanted cyl
+Lens design(vec2 L){
+  Lens r; r.pv = vec3(0.); r.F = 0.; r.oc = vec2(0.); r.ld = 1e3; r.cyl = 0.;
+  float A = uAdd, yt = ${SEG_TOP}.;
+  if (uLens == 1) { r.pv.x = A; r.F = A; }
+  else if (uLens == 2 || uLens == 4) {   // flat-top 28 bifocal, 7x28 trifocal: D-shaped segment, circle r = 14 mm cut flat at yt
+    float cy = uLens == 2 ? yt + 5. : yt + 12.;
+    float sd = max(yt - L.y, length(L - vec2(0., cy)) - 14.);
+    r.ld = abs(sd);
+    if (sd < 0.) {
+      if (uLens == 4 && L.y < yt + 7.) { r.pv.x = A * .5; r.F = A * .5; r.oc = vec2(0., yt + 3.5); }
+      else { r.pv.x = A; r.F = A; r.oc = vec2(0., uLens == 2 ? yt + 5. : yt + 12.); }
+      if (uLens == 4) r.ld = min(r.ld, abs(L.y - yt - 7.));
+    }
+  }
+  else if (uLens == 3) {   // executive: full-width segment, optical centre on the line (no image jump)
+    r.ld = abs(L.y - yt);
+    if (L.y > yt) { r.pv.x = A; r.F = A; r.oc = vec2(L.x, yt); }
+  }
+  else if (uLens == 5 || uLens == 6) {   // progressive: power ramps down a corridor; Minkwitz astigmatism on the lower sides
+    bool soft = uLens == 6; float len = soft ? 17. : 14.;
+    float t = clamp(L.y / len, 0., 1.), ramp = t * t * (3. - 2. * t);
+    float xc = -2.5 * ramp;   // near zone inset towards the nose (right eye)
+    float hw = mix(soft ? 3.5 : 2.5, soft ? 9. : 6.5, ramp), rw = soft ? 8. : 4.;
+    float Cu = (soft ? .8 : 1.1) * A * smoothstep(1., len * .6, L.y) * smoothstep(hw, hw + rw, abs(L.x - xc));
+    float th = L.x - xc > 0. ? .7853982 : 2.3561945;
+    r.pv = vec3(A * ramp, .5 * Cu * cos(2. * th), .5 * Cu * sin(2. * th)); r.F = A * ramp; r.cyl = Cu;
+  }
+  else if (uLens == 7) {   // office: reading power at the bottom, 1.25 D less at the top
+    float M = max(0., A - 1.25 * (1. - smoothstep(-12., 10., L.y)));
+    float Cu = .6 * smoothstep(5., 14., abs(L.x)) * smoothstep(-6., 6., L.y);
+    float th = L.x > 0. ? .7853982 : 2.3561945;
+    r.pv = vec3(M, .5 * Cu * cos(2. * th), .5 * Cu * sin(2. * th)); r.F = M; r.cyl = Cu;
+  }
+  return r;
+}
 vec3 turbo(float t){
   vec3 a = vec3(.19,.07,.23), b = vec3(.27,.53,.98), c = vec3(.1,.89,.71), d = vec3(.98,.73,.22), e = vec3(.48,.02,.01);
   return t < .25 ? mix(a,b,t*4.) : t < .5 ? mix(b,c,(t-.25)*4.) : t < .75 ? mix(c,d,(t-.5)*4.) : mix(d,e,(t-.75)*4.);
@@ -247,12 +369,23 @@ void main(){
   float D = demand(cuv);
   if (uShowDepth == 1) { o = vec4(turbo(clamp(log(max(D, .2) / .2) / log(25.), 0., 1.)), 1.); return; }
   bool corr = uMode == 1 || (uMode == 2 && px.x > uSplit * uRes.x);
-  vec2 df = corr ? uDfC : uDfU;
   if (uMode == 2 && abs(px.x - uSplit * uRes.x) < 1.5) { o = vec4(1.); return; }
+  // this pixel's point on the lens, and the residual error there (power vector)
+  vec2 L = (px - .5 * uRes) * uMmPerPx + vec2(0., uGaze);
+  Lens ln = design(L);
+  vec3 res = uRx; float k = 0.; vec2 mc = vec2(0.);
+  if (corr) { res = -ln.pv; k = .025 * ln.F; mc = (ln.oc - vec2(0., uGaze)) / uMmPerPx + .5 * uRes; }
+  // a zone with extra power magnifies about its optical centre (the image jump at a bifocal line)
+  vec2 spx = px - k * (px - mc);
+  cuv = uMap.xy + spx / uRes * uMap.zw; D = demand(cuv);
+  float J = length(res.yz);
+  vec2 df = vec2(-(res.x + J), -(res.x - J));
+  float al = J > 1e-4 ? .5 * atan(res.z, res.y) : 0.;
+  vec2 u = vec2(cos(al), sin(al)), v = vec2(-u.y, u.x);
   vec2 r = radii(D, df);
   vec3 c0 = lin(texture(uCam, cuv).rgb);
-  if (max(r.x, r.y) < .5) { o = vec4(srgb(c0), 1.); return; }
-  vec2 u = uAxis, v = vec2(-u.y, u.x);
+  vec3 col;
+  if (max(r.x, r.y) < .5) col = c0; else {
   float rot = fract(52.9829189 * fract(dot(px, vec2(.06711056, .00583715)))) * 6.2831853;
   vec3 sum = c0; float ws = 1.;
   int n = int(clamp(3.14159 * max(r.x, .5) * max(r.y, .5) / 3., 6., float(NMAX)));   // about one sample per 3 px of blur area
@@ -261,13 +394,25 @@ void main(){
     float fi = float(i), t = sqrt((fi + .5) / float(n)), a = fi * 2.3999632 + rot;
     vec2 q = t * vec2(cos(a), sin(a));
     vec2 off = u * q.x * r.x + v * q.y * r.y;
-    vec2 cuv2 = uMap.xy + (px + off) / uRes * uMap.zw;
+    vec2 cuv2 = uMap.xy + (spx + off) / uRes * uMap.zw;
     vec2 r2 = max(radii(demand(cuv2), df), vec2(.5));
     vec2 k = vec2(dot(off, u) / r2.x, dot(off, v) / r2.y);
     float w = clamp((1. - length(k)) * 2. + 1., 0., 1.);   // a sharp neighbour doesn't smear into a blurred one
     sum += lin(texture(uCam, cuv2).rgb) * w; ws += w;
   }
-  o = vec4(srgb(sum / ws), 1.);
+  col = sum / ws;
+  }
+  if (corr) {
+    if (ln.ld / uMmPerPx < 1.2) col = mix(col, vec3(.02), .55);   // the visible segment edge
+    if (uLensMap == 1) {
+      float a = clamp(ln.pv.x / max(uAdd, .25), 0., 1.), c = clamp((ln.cyl - .25) / max(uAdd, .25), 0., 1.);
+      col = mix(col, vec3(.1, .75, .3), .35 * a); col = mix(col, vec3(.9, .1, .1), .5 * c);
+      // thin 0.5 D power contours, only where power changes across the screen
+      float q = ln.pv.x / .5, fw = fwidth(q);
+      if (fw > 1e-5 && abs(fract(q - .5) - .5) / fw < .8) col = mix(col, vec3(1.), .35);
+    }
+  }
+  o = vec4(srgb(col), 1.);
 }`;
 function sh(type, src) { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; }
 const prog = gl.createProgram(); gl.attachShader(prog, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, FS)); gl.linkProgram(prog);
@@ -275,7 +420,7 @@ if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) { msg('Shader error: ' + gl.g
 gl.useProgram(prog);
 const buf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, buf); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
 const loc = gl.getAttribLocation(prog, 'p'); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
-const U = {}; for (const n of ['uCam', 'uDepth', 'uRes', 'uMap', 'uPxPerRad', 'uAmp', 'uPupil', 'uTol', 'uMaxR', 'uSplit', 'uHasDepth', 'uDfU', 'uDfC', 'uAxis', 'uMode', 'uShowDepth', 'uPerAcc']) U[n] = gl.getUniformLocation(prog, n);
+const U = {}; for (const n of ['uCam', 'uDepth', 'uRes', 'uMap', 'uPxPerRad', 'uAmp', 'uPupil', 'uTol', 'uMaxR', 'uSplit', 'uHasDepth', 'uRx', 'uAdd', 'uMmPerPx', 'uGaze', 'uMode', 'uShowDepth', 'uPerAcc', 'uLens', 'uLensMap']) U[n] = gl.getUniformLocation(prog, n);
 const mkTex = () => { const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t); for (const [a, b] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, a, b); return t; };
 const camTex = mkTex(), depTex = mkTex();
 gl.uniform1i(U.uCam, 0); gl.uniform1i(U.uDepth, 1);
@@ -316,8 +461,9 @@ function render() {
     gl.uniform2f(U.uRes, cv.width, cv.height); gl.uniform4f(U.uMap, ...g.map); gl.uniform1f(U.uPxPerRad, g.pxPerRad);
     gl.uniform1f(U.uAmp, amplitude(P.age)); gl.uniform1f(U.uPupil, P.pupil / 1000); gl.uniform1f(U.uTol, TOL); gl.uniform1f(U.uMaxR, 36 * dpr);
     gl.uniform1f(U.uSplit, split); gl.uniform1f(U.uHasDepth, hasDepth ? 1 : 0);
-    gl.uniform2f(U.uDfU, ...dfar(false)); gl.uniform2f(U.uDfC, ...dfar(true));
-    const a = P.axis * Math.PI / 180; gl.uniform2f(U.uAxis, Math.cos(a), Math.sin(a));   // TABO axis, seen by the wearer, y down
+    gl.uniform3f(U.uRx, ...toPV(P.sph, P.cyl, P.axis));   // TABO axis, seen by the wearer, y down
+    gl.uniform1f(U.uAdd, P.add); gl.uniform1f(U.uMmPerPx, 25 / g.pxPerRad); gl.uniform1f(U.uGaze, P.gaze);
+    gl.uniform1i(U.uLens, LENS_IDX[P.lens]); gl.uniform1i(U.uLensMap, P.lensMap ? 1 : 0);
     gl.uniform1i(U.uMode, P.mode === 'cor' ? 1 : P.mode === 'split' ? 2 : 0); gl.uniform1i(U.uShowDepth, P.showDepth ? 1 : 0); gl.uniform1i(U.uPerAcc, P.perAcc ? 1 : 0);
     gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, depTex);
     gl.drawArrays(gl.TRIANGLES, 0, 3); frames++;
@@ -439,11 +585,14 @@ function probeDemand() {   // median demand in a small patch around the tapped p
 function updateProbe() {
   if (!probe || !SRC.ready || !DEP.d) { $('probe').hidden = $('ring').hidden = true; return; }
   const [x, y] = probe, W = cv.clientWidth;
-  const D = probeDemand(), corr = P.mode === 'cor' || (P.mode === 'split' && x > split * W), df = dfar(corr), amp = amplitude(P.age);
+  const D = probeDemand(), corr = P.mode === 'cor' || (P.mode === 'split' && x > split * W), amp = amplitude(P.age);
+  const g = geometry(), mmPerCss = 25 / (g.pxPerRad * W / cv.width), H = cv.clientHeight;
+  const ln = lensAt((x - W / 2) * mmPerCss, (y - H / 2) * mmPerCss + P.gaze);
+  const df = dfFromPV(corr ? ln.pv.map(v => -v) : toPV(P.sph, P.cyl, P.axis));
   const acc = P.perAcc ? Math.min(amp, Math.max(0, D - (df[0] + df[1]) / 2)) : Math.min(amp, Math.max(0, -(df[0] + df[1]) / 2));
   const e = df.map(v => Math.max(0, Math.abs(D - v - acc) - TOL)), arc = e.map(v => P.pupil / 1000 * v * 3437.7);
   const blur = arc[0] < 0.5 && arc[1] < 0.5 ? 'sharp' : Math.abs(arc[0] - arc[1]) < 1 ? 'blur ' + Math.round(Math.max(...arc)) + ' arcmin' : 'blur ' + Math.round(arc[0]) + ' × ' + Math.round(arc[1]) + ' arcmin (streaked)';
-  $('probe').textContent = fmtM(1 / D) + ' away · ' + (corr ? 'with glasses: ' : 'uncorrected: ') + blur;
+  $('probe').textContent = fmtM(1 / D) + ' away · ' + (corr ? 'through the ' + ln.zone + ': ' : 'uncorrected: ') + blur;
   $('probe').hidden = false; $('ring').hidden = false; $('ring').style.left = x + 'px'; $('ring').style.top = y + 'px';
 }
 
